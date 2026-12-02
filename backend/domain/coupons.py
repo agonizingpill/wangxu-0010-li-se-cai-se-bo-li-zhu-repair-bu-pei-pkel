@@ -1,9 +1,12 @@
-"""Append dry mock-set observations and query the available calibration scope."""
+"""Append dry mock-set observations, withdraw bad coupons and query calibration scope."""
 from fastapi import APIRouter, Depends
 
 from core.access import allow
 from core.db import transaction
-from domain.contracts import Medium, SampleIn
+from core.errors import DomainError
+from core.locks import hold_calibration
+from domain.calibration import invalidate_for_sample, requeue_suspended
+from domain.contracts import CouponWithdrawalIn, Medium, SampleIn
 
 router = APIRouter(prefix="/adhesive-coupons", tags=["Matched mock observations"])
 
@@ -20,21 +23,70 @@ def insert_sample(conn, body: SampleIn, *, demo=False):
 
 def samples(conn, medium):
     return conn.execute("""
-        SELECT * FROM adhesive_samples WHERE medium=%s ORDER BY panel,code LIMIT 500
+        SELECT * FROM adhesive_samples
+        WHERE medium=%s AND withdrawn_at IS NULL ORDER BY panel,code LIMIT 500
         """, (medium,)).fetchall()
 
 
+def sample_is_retained(conn, code):
+    """Whether an observation may still train a model."""
+    row = conn.execute("SELECT withdrawn_at FROM adhesive_samples WHERE code=%s", (code,)).fetchone()
+    if row is None:
+        raise DomainError(404, "Mock observation not found")
+    if row["withdrawn_at"] is not None:
+        raise DomainError(409, "Mock observation has been withdrawn")
+    return row
+
+
+def record_training_set(conn, job_id, codes):
+    if not codes:
+        return
+    conn.execute("""
+        INSERT INTO match_samples(job_id,sample_code)
+        SELECT %s,unnest(%s::text[]) ON CONFLICT DO NOTHING
+        """, (job_id, list(codes)))
+
+
 @router.post("", status_code=201)
-def enter_sample(body: SampleIn, _actor=Depends(allow("admin"))):
+def enter_sample(body: SampleIn, actor=Depends(allow("admin"))):
     with transaction() as conn:
-        return insert_sample(conn, body)
+        hold_calibration(conn)
+        row = insert_sample(conn, body)
+        if row is None:
+            raise DomainError(409, "A mock observation with this code already exists")
+        # A newly entered coupon may widen a calibration set that left seats suspended.
+        jobs = requeue_suspended(conn, body.medium.value)
+        return {**row, "requeued_jobs": jobs}
+
+
+@router.post("/{code}/withdraw")
+def withdraw_sample(code: str, body: CouponWithdrawalIn, actor=Depends(allow("admin"))):
+    with transaction() as conn:
+        hold_calibration(conn)
+        sample_is_retained(conn, code)
+        row = conn.execute("""
+            UPDATE adhesive_samples SET withdrawn_at=now(),withdrawn_by=%s,withdrawal_note=%s
+            WHERE code=%s AND withdrawn_at IS NULL
+            RETURNING code,panel,medium
+            """, (actor["id"], body.note, code)).fetchone()
+        if row is None:
+            raise DomainError(409, "Mock observation has already been withdrawn")
+        reason = f"Calibration coupon {code} withdrawn: {body.note}"
+        outcome = invalidate_for_sample(conn, code, actor["id"], reason)
+        jobs = requeue_suspended(conn, row["medium"])
+        return {
+            "sample": row["code"], "panel": row["panel"], "medium": row["medium"],
+            **outcome,
+            "requeued_jobs": jobs,
+        }
 
 
 @router.get("/coverage")
 def coverage(medium: Medium, _actor=Depends(allow())):
     with transaction() as conn:
         rows = conn.execute("""
-            SELECT panel,count(*) AS sample_count FROM adhesive_samples
-            WHERE medium=%s GROUP BY panel ORDER BY panel
+            SELECT panel,count(*) FILTER (WHERE withdrawn_at IS NULL) AS sample_count,
+                   count(*) FILTER (WHERE withdrawn_at IS NOT NULL) AS withdrawn_count
+            FROM adhesive_samples WHERE medium=%s GROUP BY panel ORDER BY panel
             """, (medium.value,)).fetchall()
         return {"medium": medium.value, "panels": rows}

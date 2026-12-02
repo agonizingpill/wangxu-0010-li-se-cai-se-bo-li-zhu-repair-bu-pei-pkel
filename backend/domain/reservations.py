@@ -4,9 +4,10 @@ from fastapi import APIRouter, Depends
 from core.access import allow
 from core.db import transaction
 from core.errors import DomainError
+from core.locks import share_calibration
 from domain.contracts import BeadLockIn, LockState, WithdrawalIn
 from domain.intake import get_socket
-from domain.matches import load_match
+from domain.matches import require_current
 from domain.stock import get_bead, physical_fit
 
 router = APIRouter(tags=["Reversible reserve"])
@@ -33,14 +34,26 @@ def eligible(socket, bead, match):
         raise DomainError(409, "Predicted post-set color exceeds the match tolerance")
 
 
+def check_current(conn, match):
+    """Reservations may only cite a match whose coupon set has not changed since."""
+    withdrawn = conn.execute("""
+        SELECT s.code FROM match_samples ms JOIN adhesive_samples s ON s.code=ms.sample_code
+        WHERE ms.job_id=%s AND s.withdrawn_at IS NOT NULL LIMIT 1
+        """, (match["job_id"],)).fetchone()
+    if withdrawn is not None:
+        raise DomainError(409, "Matching run used a withdrawn calibration coupon; rerun matching")
+
+
 @router.post("/sockets/{socket}/locks", status_code=201)
 def reserve(socket: str, body: BeadLockIn, actor=Depends(allow("operator", "admin"))):
     with transaction() as conn:
+        share_calibration(conn)
         seat = get_socket(conn, socket, lock=True)
         if not seat["repair_permitted"]:
             raise DomainError(409, "Owner ledger records exhibit-only permission")
         bead = get_bead(conn, body.bead_code, lock=True)
-        match = load_match(conn, socket, body.job_id)
+        match = require_current(conn, socket, body.job_id)
+        check_current(conn, match)
         eligible(seat, bead, match)
         occupied = conn.execute("""
             SELECT 1 FROM bead_locks WHERE status IN ('locked','witnessed') AND (socket=%s OR bead_code=%s)

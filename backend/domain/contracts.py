@@ -72,6 +72,10 @@ class WithdrawalIn(BaseModel):
     note: str = Field(min_length=5, max_length=280)
 
 
+class CouponWithdrawalIn(BaseModel):
+    note: str = Field(min_length=5, max_length=280)
+
+
 class WitnessIn(BaseModel):
     bead_code: Code
     observed_rgb: RGB

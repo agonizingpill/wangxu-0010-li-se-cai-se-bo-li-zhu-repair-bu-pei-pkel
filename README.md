@@ -37,9 +37,18 @@ HTTP 网关端口为 `18429`，直连 API 为 `19429`，PostgreSQL 为 `17929`�
 |---|---|
 | `GET/POST /artifacts`、`POST /artifacts/{object_code}/sockets`、`GET /sockets/{code}` | 查和填报物件、授权、缺位和修复档 |
 | `GET/POST /bead-stock`、`GET /adhesive-coupons/coverage`、`POST /adhesive-coupons` | 查备珠来源或登记既有校准观测 |
-| `POST/GET /sockets/{socket}/match`、`GET /jobs/{id}` | 排队并查看分组验算与候选色差 |
+| `POST /adhesive-coupons/{code}/withdraw` | 撤下固化色抄录错的试片，失效受影响比色并排队重算 |
+| `POST/GET /sockets/{socket}/match?job=`、`GET /sockets/{socket}/matches`、`GET /jobs/{id}` | 排队并查看当前或留档比色，按任务号查历史 |
 | `POST /sockets/{socket}/locks`、`POST /bead-locks/{id}/withdraw` | 预留或退回备珠 |
 | `POST /bead-locks/{id}/witness`、`GET /completed-placements` | 完成独立见证并查交接档案 |
+
+## 试片更正
+
+每个比色档案都记下实际参与训练的五条以上观测（`match_samples`）。撤下试片时写入撤片时间与备注，并把用过它的未失效比色一并标记失效：证据本身原样留档，只是不能再用于估色或预留。未参与过该比色的结果不受影响。
+
+失效后相关孔位的估色立即停用：`GET /sockets/{socket}/match` 返回 `409`，旧的预留一并退回，`GET .../match?job=` 和 `GET .../matches` 仍可查失效原因。系统自动用剩余试片排队重算，整板按板留组验算合格后才恢复估色；若剩余试片凑不出三个合格模拟板或验算未过，孔位保持停用，补录新试片后自动再排一次。
+
+计算任务与撤片共用 PostgreSQL 咨询锁：撤片等待在算任务提交，在算任务读到的也是撤片后的试片集，因此晚算完的任务不会放出用过已撤试片的结果。
 
 ## 计算口径
 

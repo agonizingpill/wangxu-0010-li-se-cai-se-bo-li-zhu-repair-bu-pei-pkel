@@ -58,4 +58,4 @@ def train(rows):
         "validation": validation,
         "mean_delta_e76": round(overall, 4),
         "within_validation_threshold": overall <= MAX_VALIDATION_DELTA,
-    }
+    }, [row["code"] for row in selected]

@@ -5,9 +5,11 @@ from psycopg.types.json import Jsonb
 from core.access import allow
 from core.db import transaction
 from core.errors import DomainError
+from core.locks import share_calibration
 from domain.contracts import LockState, WitnessIn
 from domain.intake import get_socket
 from domain.lab import delta_e, from_row, to_lab
+from domain.matches import load_match
 from domain.reservations import get_lock
 
 router = APIRouter(tags=["Placement witness"])
@@ -17,6 +19,7 @@ WITNESS_COLOR_DELTA = 7.0
 @router.post("/bead-locks/{lock_id}/witness", status_code=201)
 def witness(lock_id: int, body: WitnessIn, actor=Depends(allow("admin"))):
     with transaction() as conn:
+        share_calibration(conn)
         row = get_lock(conn, lock_id, lock=True)
         if row["status"] != LockState.LOCKED:
             raise DomainError(409, "Placement is not awaiting a witness")
@@ -24,6 +27,11 @@ def witness(lock_id: int, body: WitnessIn, actor=Depends(allow("admin"))):
             raise DomainError(409, "Reservation and placement need distinct staff")
         if row["bead_code"] != body.bead_code:
             raise DomainError(409, "Witness bead code differs from the reserved spare")
+        # A reservation made on a now-invalidated match must not reach a witness;
+        # a superseded-but-still-valid run is fine because its coupons are retained.
+        match = load_match(conn, row["socket"], row["matching_job_id"])
+        if match["invalidated_at"] is not None:
+            raise DomainError(409, "Reservation is based on an invalidated match; rerun matching")
         seat = get_socket(conn, row["socket"])
         found = to_lab(body.observed_rgb)
         measured_delta = round(delta_e(found, from_row(seat, "target")), 4)
